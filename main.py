@@ -235,10 +235,12 @@ def fmt_dur(sec):
 class Notifier:
     CHANNEL = "boom_trade_trades"
 
-    def __init__(self):
+    def __init__(self, log=None):
         self.queue = queue.Queue()
         self.next_id = 1000
         self.ok = None
+        self.log = log
+        self.warned_off = False
         threading.Thread(target=self._loop, daemon=True).start()
 
     def send(self, title, text):
@@ -253,6 +255,8 @@ class Notifier:
             except Exception as e:
                 if self.ok is not False:
                     print("Notification impossible :", e)
+                    if self.log:
+                        self.log("Erreur notification : %s" % e)
                 self.ok = False
 
     def _notify(self, title, text):
@@ -266,6 +270,12 @@ class Notifier:
         Version = autoclass("android.os.Build$VERSION")
         act = PythonActivity.mActivity
         nm = act.getSystemService(Context.NOTIFICATION_SERVICE)
+        if Version.SDK_INT >= 24 and not nm.areNotificationsEnabled():
+            if not self.warned_off and self.log:
+                self.log("Erreur : notifications bloquées par Android. Réglages > Notifications > Autoriser.")
+            self.warned_off = True
+            return
+        self.warned_off = False
         if Version.SDK_INT >= 26:
             NotificationChannel = autoclass("android.app.NotificationChannel")
             NotificationManager = autoclass("android.app.NotificationManager")
@@ -297,15 +307,63 @@ class Notifier:
         self.ok = True
 
 
-def request_notification_permission():
-    """Android 13+ : demander l'autorisation d'afficher des notifications."""
+def android_sdk():
+    """Version d'Android (API), 0 hors Android."""
     try:
         from jnius import autoclass
-        if autoclass("android.os.Build$VERSION").SDK_INT >= 33:
+        return int(autoclass("android.os.Build$VERSION").SDK_INT)
+    except Exception:
+        return 0
+
+
+def notif_enabled():
+    """True / False sur Android, None ailleurs."""
+    try:
+        from jnius import autoclass
+        act = autoclass("org.kivy.android.PythonActivity").mActivity
+        Context = autoclass("android.content.Context")
+        nm = act.getSystemService(Context.NOTIFICATION_SERVICE)
+        return bool(nm.areNotificationsEnabled())
+    except Exception:
+        return None
+
+
+def request_notification_permission(callback=None):
+    """Android 13+ : affiche la fenetre systeme "Autoriser les notifications ?".
+    Retourne True si la demande a ete envoyee."""
+    try:
+        if android_sdk() >= 33:
             from android.permissions import request_permissions
-            request_permissions(["android.permission.POST_NOTIFICATIONS"])
+
+            def cb(_perms, grants):
+                if callback:
+                    callback(bool(grants) and all(grants))
+            request_permissions(["android.permission.POST_NOTIFICATIONS"], cb)
+            return True
     except Exception as e:
         print("Permission notifications :", e)
+    return False
+
+
+def open_notification_settings():
+    """Ouvre la page Android des notifications de l'application."""
+    try:
+        from jnius import autoclass
+        act = autoclass("org.kivy.android.PythonActivity").mActivity
+        Intent = autoclass("android.content.Intent")
+        pkg = act.getPackageName()
+        if android_sdk() >= 26:
+            i = Intent("android.settings.APP_NOTIFICATION_SETTINGS")
+            i.putExtra("android.provider.extra.APP_PACKAGE", pkg)
+        else:
+            Uri = autoclass("android.net.Uri")
+            i = Intent("android.settings.APPLICATION_DETAILS_SETTINGS", Uri.parse("package:" + pkg))
+        i.addFlags(0x10000000)  # NEW_TASK
+        act.startActivity(i)
+        return True
+    except Exception as e:
+        print("Ouverture parametres :", e)
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -922,8 +980,7 @@ def run_app():
             except Exception:
                 pass
             self.log_lines = []
-            self.notifier = Notifier()
-            request_notification_permission()
+            self.notifier = Notifier(self.log)
             self.engine = Engine(self.cfg, self.user_data_dir, self.log, self.notifier.send)
             self._pos_keys = None
             self._hist_len = -1
@@ -984,7 +1041,60 @@ def run_app():
             self.build_journal()
             self.go("home")
             Clock.schedule_interval(self.refresh, 1.0)
+            Clock.schedule_once(self._startup_permission, 1.5)
             return root
+
+        # ------------------------------------------------------------ notifications
+        def _startup_permission(self, _dt):
+            if self.cfg.get("notify", True) and notif_enabled() is False:
+                request_notification_permission(self._on_perm_result)
+
+        @mainthread
+        def _on_perm_result(self, granted):
+            if granted:
+                self.log("Notifications autorisées.")
+            else:
+                self.log("Erreur : notifications refusées. Réglages > Notifications > Autoriser.")
+            self.update_notif_status()
+
+        def allow_notifications(self):
+            state = notif_enabled()
+            if state is None:
+                self.lbl_notif.text = "Notifications disponibles uniquement sur Android."
+                return
+            if state:
+                self.update_notif_status()
+                return
+            if not request_notification_permission(self._after_allow):
+                open_notification_settings()
+
+        @mainthread
+        def _after_allow(self, granted):
+            if not granted:
+                # Android n'affiche plus la fenetre apres 2 refus : page des parametres
+                open_notification_settings()
+            self.update_notif_status()
+
+        def test_notification(self):
+            if notif_enabled() is False:
+                self.lbl_notif.text = ("[color=%s]Bloquées : appuyez d'abord sur Autoriser.[/color]"
+                                       % hexcol(C_RED))
+                return
+            self.notifier.send("Boom Trade", "Test : les notifications fonctionnent.")
+            self.log("Notification de test envoyée.")
+
+        def update_notif_status(self, *_a):
+            st = notif_enabled()
+            if st is None:
+                txt = "[color=%s]Statut : hors Android[/color]" % hexcol(C_MUTED)
+            elif st:
+                txt = "[color=%s]Statut : autorisées[/color]" % hexcol(C_GREEN)
+            else:
+                txt = "[color=%s]Statut : bloquées par Android[/color]" % hexcol(C_RED)
+            sdk = android_sdk()
+            if sdk:
+                txt += "  [size=11sp][color=%s](Android API %d)[/color][/size]" % (hexcol(C_MUTED), sdk)
+            self.lbl_notif.text = txt
 
         def go(self, name):
             self.sm.current = name
@@ -1157,6 +1267,17 @@ def run_app():
                         r.add_widget(anchor)
                         card.add_widget(r)
                     self.inputs[key] = (w, kind)
+                if title == "Notifications":
+                    self.lbl_notif = Txt("", 13, C_MUTED)
+                    card.add_widget(self.lbl_notif)
+                    r = row(dp(44))
+                    b1 = FlatButton("Autoriser", bg=C_GREEN, fg=C_BG, fs=14)
+                    b1.bind(on_release=lambda *_a: self.allow_notifications())
+                    b2 = FlatButton("Tester", bg=C_INPUT, fg=C_ACCENT, fs=14)
+                    b2.bind(on_release=lambda *_a: self.test_notification())
+                    r.add_widget(b1)
+                    r.add_widget(b2)
+                    card.add_widget(r)
                 p.add_widget(card)
             b = FlatButton("ENREGISTRER LES RÉGLAGES", bg=C_ACCENT, fg=C_BG, height=dp(54), fs=15)
             b.bind(on_release=lambda *_a: self.save_settings())
@@ -1357,6 +1478,9 @@ def run_app():
                    " avec cassure du haut" if c["need_break"] else "",
                    c["trail_pct"], (" · stop-loss %g %%" % c["stop_loss"]) if c["stop_loss"] > 0 else "",
                    c["trade_amount"], q, c["max_positions"], prix))
+
+            if self.sm.current == "settings":
+                self.update_notif_status()
 
             # page positions
             keys = tuple(sorted(positions))
