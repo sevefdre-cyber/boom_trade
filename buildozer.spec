@@ -4,11 +4,11 @@ package.name = boom_trade
 package.domain = org.boomtrade
 source.dir = .
 source.include_exts = py,png,jpg,kv,json
-version = 1.0
+version = 1.1
 requirements = python3,kivy==2.3.0,requests,urllib3,certifi,charset-normalizer,idna
 orientation = portrait
 fullscreen = 0
-android.permissions = INTERNET,ACCESS_NETWORK_STATE,WAKE_LOCK
+android.permissions = INTERNET,ACCESS_NETWORK_STATE,WAKE_LOCK,POST_NOTIFICATIONS,VIBRATE
 android.api = 33
 android.minapi = 24
 android.ndk = 25b
