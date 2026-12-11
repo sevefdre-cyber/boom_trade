@@ -25,7 +25,13 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-v2-${{ hashFiles('buildozer.spec') }}
+      - name: Preparation SDK Android (build-tools 34)
+        run: |
+          yes | buildozer android debug || true
+          SDK=$HOME/.buildozer/android/platform/android-sdk
+          yes | $SDK/tools/bin/sdkmanager --sdk_root=$SDK "build-tools;34.0.0" "platforms;android-33" "platform-tools"
+          ls $SDK/build-tools
       - name: Compilation APK
         run: yes | buildozer -v android debug
       - name: Renommer
