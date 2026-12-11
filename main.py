@@ -8,11 +8,14 @@ Strategie : "cassure de calme" sur bougies 1h
 AVERTISSEMENT : code educatif, sans garantie. Le trading comporte un risque de perte totale.
 """
 import os
+import math
+import bisect
 import json
 import time
 import hmac
 import hashlib
 import threading
+import queue
 import traceback
 from decimal import Decimal, ROUND_DOWN
 from urllib.parse import urlencode
@@ -54,6 +57,7 @@ DEFAULTS = {
     "monitor_interval": 3,    # secondes entre deux verifications des positions
     "cooldown_h": 6,          # pause (h) sur un jeton apres fermeture
     "exclude": "",            # jetons/paires exclus en plus : "PEPE,SHIBUSDT"
+    "notify": True,           # notification Android a l'achat et a la vente
 }
 
 
@@ -207,6 +211,9 @@ SECTIONS = [
         ("stop_loss", "Stop-loss fixe (%)", "Depuis le prix d'entrée · 0 = off", "float"),
         ("cooldown_h", "Pause après vente (h)", "Avant de retrader le même jeton", "int"),
     ]),
+    ("Notifications", [
+        ("notify", "Notifications achat / vente", "Alerte sur le téléphone à chaque ouverture et clôture", "bool"),
+    ]),
     ("Avancé", [
         ("scan_interval", "Intervalle de scan (s)", "Temps entre deux analyses du marché", "int"),
         ("monitor_interval", "Suivi des positions (s)", "Fréquence de vérification des prix", "int"),
@@ -223,12 +230,92 @@ def fmt_dur(sec):
 
 
 # --------------------------------------------------------------------------
+# Notifications Android (fil dedie : fonctionne aussi app en arriere-plan)
+# --------------------------------------------------------------------------
+class Notifier:
+    CHANNEL = "boom_trade_trades"
+
+    def __init__(self):
+        self.queue = queue.Queue()
+        self.next_id = 1000
+        self.ok = None
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def send(self, title, text):
+        self.queue.put((title, text))
+
+    def _loop(self):
+        # thread jamais termine -> pas besoin de jnius.detach()
+        while True:
+            title, text = self.queue.get()
+            try:
+                self._notify(title, text)
+            except Exception as e:
+                if self.ok is not False:
+                    print("Notification impossible :", e)
+                self.ok = False
+
+    def _notify(self, title, text):
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Context = autoclass("android.content.Context")
+        Intent = autoclass("android.content.Intent")
+        PendingIntent = autoclass("android.app.PendingIntent")
+        Builder = autoclass("android.app.Notification$Builder")
+        BigText = autoclass("android.app.Notification$BigTextStyle")
+        Version = autoclass("android.os.Build$VERSION")
+        act = PythonActivity.mActivity
+        nm = act.getSystemService(Context.NOTIFICATION_SERVICE)
+        if Version.SDK_INT >= 26:
+            NotificationChannel = autoclass("android.app.NotificationChannel")
+            NotificationManager = autoclass("android.app.NotificationManager")
+            ch = NotificationChannel(self.CHANNEL, "Achats et ventes",
+                                     NotificationManager.IMPORTANCE_HIGH)
+            ch.enableVibration(True)
+            nm.createNotificationChannel(ch)
+            b = Builder(act, self.CHANNEL)
+        else:
+            b = Builder(act)
+            b.setPriority(1)
+            b.setDefaults(-1)
+        intent = Intent(act, PythonActivity)
+        intent.setFlags(0x20000000 | 0x04000000)  # SINGLE_TOP | CLEAR_TOP
+        flags = 0x08000000                        # UPDATE_CURRENT
+        if Version.SDK_INT >= 23:
+            flags |= 0x04000000                   # IMMUTABLE (obligatoire Android 12+)
+        pi = PendingIntent.getActivity(act, 0, intent, flags)
+        b.setContentTitle(title)
+        b.setContentText(text)
+        b.setStyle(BigText().bigText(text))
+        b.setSmallIcon(act.getApplicationInfo().icon)
+        b.setContentIntent(pi)
+        b.setAutoCancel(True)
+        b.setWhen(int(time.time() * 1000))
+        b.setShowWhen(True)
+        self.next_id += 1
+        nm.notify(self.next_id, b.build())
+        self.ok = True
+
+
+def request_notification_permission():
+    """Android 13+ : demander l'autorisation d'afficher des notifications."""
+    try:
+        from jnius import autoclass
+        if autoclass("android.os.Build$VERSION").SDK_INT >= 33:
+            from android.permissions import request_permissions
+            request_permissions(["android.permission.POST_NOTIFICATIONS"])
+    except Exception as e:
+        print("Permission notifications :", e)
+
+
+# --------------------------------------------------------------------------
 # Moteur de trading
 # --------------------------------------------------------------------------
 class Engine:
-    def __init__(self, cfg, data_dir, log):
+    def __init__(self, cfg, data_dir, log, notify=None):
         self.cfg = cfg
         self.log = log
+        self._notify_cb = notify
         self.paper = cfg["paper"]
         self.client = Binance(cfg["api_key"], cfg["api_secret"], cfg["testnet"])
         self.pos_file = os.path.join(data_dir, "positions.json")
@@ -424,6 +511,17 @@ class Engine:
             self._save()
         self.prices[sym] = entry
         self.log("ACHAT %s · %.8g @ %.8g%s" % (sym, qty, entry, " (SIM)" if self.paper else ""))
+        self.notify("▲ ACHAT %s%s" % (sym, " (simulation)" if self.paper else ""),
+                    "Prix d'entrée %.8g · montant %.2f %s · calme %s h, volume +%.0f %%"
+                    % (entry, entry * qty, self.cfg["quote"], sig.get("calm_hours", "?"),
+                       sig.get("vol_pct", 0)))
+
+    def notify(self, title, text):
+        if self._notify_cb and self.cfg.get("notify", True):
+            try:
+                self._notify_cb(title, text)
+            except Exception:
+                pass
 
     def close_position(self, sym, px, reason):
         with self.lock:
@@ -470,6 +568,11 @@ class Engine:
             self.cooldown[sym] = time.time() + self.cfg["cooldown_h"] * 3600
         self.log("VENTE %s @ %.8g · P/L %+.2f %% (%s)%s"
                  % (sym, exit_px, pnl, reason, " (SIM)" if pos["paper"] else ""))
+        self.notify("%s VENTE %s  %+.2f %%%s" % ("▲" if pnl >= 0 else "▼", sym, pnl,
+                                                 " (simulation)" if pos["paper"] else ""),
+                    "Sortie %.8g (entrée %.8g) · P/L %+.2f %s · %s"
+                    % (exit_px, pos["entry"], (exit_px - pos["entry"]) * pos["qty"],
+                       self.cfg["quote"], reason))
 
     def _all_prices(self):
         return {p["symbol"]: float(p["price"]) for p in self.client.get("/api/v3/ticker/price")}
@@ -540,11 +643,47 @@ def pnl_markup(v, suffix=" %", fmt="%+.2f"):
     return "[color=%s]%s%s[/color]" % (hexcol(col), fmt % v, suffix)
 
 
+# --------------------------------------------------------------------------
+# Geometrie du cadre anime (contour arrondi parcouru par un trait lumineux)
+# --------------------------------------------------------------------------
+def rrect_path(x, y, w, h, r, seg=8):
+    """Points d'un rectangle arrondi, sens horaire, ferme."""
+    r = max(0.0, min(r, w / 2.0, h / 2.0))
+    centers = [(x + w - r, y + h - r), (x + w - r, y + r), (x + r, y + r), (x + r, y + h - r)]
+    pts = []
+    for i, (cx, cy) in enumerate(centers):
+        a0 = 90 - 90 * i
+        for k in range(seg + 1):
+            a = math.radians(a0 - 90.0 * k / seg)
+            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    pts.append(pts[0])
+    cum = [0.0]
+    for i in range(1, len(pts)):
+        cum.append(cum[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+    return pts, cum
+
+
+def path_points(pts, cum, start, length, n=36):
+    """Liste plate [x0, y0, x1, y1, ...] du morceau de contour [start, start+length]."""
+    total = cum[-1]
+    if total <= 0:
+        return []
+    out = []
+    for j in range(n + 1):
+        d = (start + length * j / float(n)) % total
+        i = min(max(bisect.bisect_right(cum, d) - 1, 0), len(pts) - 2)
+        seg = cum[i + 1] - cum[i]
+        t = (d - cum[i]) / seg if seg > 0 else 0.0
+        out += [pts[i][0] + (pts[i + 1][0] - pts[i][0]) * t,
+                pts[i][1] + (pts[i + 1][1] - pts[i][1]) * t]
+    return out
+
+
 def run_app():
     from kivy.app import App
     from kivy.clock import Clock, mainthread
     from kivy.core.window import Window
-    from kivy.graphics import Color, RoundedRectangle
+    from kivy.graphics import Color, RoundedRectangle, Line, Ellipse
     from kivy.metrics import dp
     from kivy.properties import BooleanProperty
     from kivy.uix.anchorlayout import AnchorLayout
@@ -644,6 +783,111 @@ def run_app():
             self.bind(minimum_height=self.setter("height"))
             paint(self, bg, dp(14))
 
+    class TradeFrame(Label):
+        """Mot TRADE dans un cadre : vert anime qui tourne quand le bot est en
+        marche, jaune anime au demarrage, rouge fixe a l'arret."""
+        def __init__(self, **kw):
+            super().__init__(text="TRADE", bold=True, font_size="19sp", color=C_RED,
+                             halign="center", valign="middle", **kw)
+            self.mode = None
+            self.phase = 0.0
+            self._ev = None
+            self._pts = None
+            self.listeners = []
+            with self.canvas.after:
+                self.c_base = Color(*C_RED)
+                self.l_base = Line(width=dp(1.3))
+                self.c_glow = Color(0, 0, 0, 0)
+                self.l_glow1 = Line(width=dp(4), cap="round")
+                self.l_glow2 = Line(width=dp(4), cap="round")
+                self.c_head = Color(0, 0, 0, 0)
+                self.l_head1 = Line(width=dp(2), cap="round")
+                self.l_head2 = Line(width=dp(2), cap="round")
+            self.bind(pos=self._geom, size=self._geom)
+            self.set_mode("stopped")
+
+        def _geom(self, *_a):
+            m = dp(3)
+            x, y, w, h = self.x + m, self.y + m, self.width - 2 * m, self.height - 2 * m
+            if w <= 0 or h <= 0:
+                return
+            r = dp(9)
+            self.l_base.rounded_rectangle = (x, y, w, h, r)
+            self._pts = rrect_path(x, y, w, h, r)
+            self._draw()
+
+        def set_mode(self, mode):
+            if mode == self.mode:
+                return
+            self.mode = mode
+            col = {"running": C_GREEN, "starting": C_ACCENT}.get(mode, C_RED)
+            animated = mode in ("running", "starting")
+            self.color = col
+            self.c_base.rgba = (col[0], col[1], col[2], 0.28 if animated else 1.0)
+            self.c_glow.rgba = (col[0], col[1], col[2], 0.35 if animated else 0)
+            self.c_head.rgba = (col[0], col[1], col[2], 1.0 if animated else 0)
+            if animated and self._ev is None:
+                self._ev = Clock.schedule_interval(self._tick, 1 / 30.0)
+            elif not animated and self._ev is not None:
+                self._ev.cancel()
+                self._ev = None
+            self._draw()
+            for f in self.listeners:
+                f(self.mode, self.phase)
+
+        def _tick(self, dt):
+            speed = 0.6 if self.mode == "running" else 1.1   # tours par seconde
+            self.phase = (self.phase + dt * speed) % 1.0
+            self._draw()
+            for f in self.listeners:
+                f(self.mode, self.phase)
+
+        def _draw(self):
+            if not self._pts or self.mode not in ("running", "starting"):
+                for ln in (self.l_glow1, self.l_glow2, self.l_head1, self.l_head2):
+                    ln.points = []
+                return
+            pts, cum = self._pts
+            total = cum[-1]
+            L = total * 0.22
+            for k, (g, hd) in enumerate(((self.l_glow1, self.l_head1), (self.l_glow2, self.l_head2))):
+                start = (self.phase + 0.5 * k) * total
+                g.points = path_points(pts, cum, start, L)
+                hd.points = path_points(pts, cum, start + L * 0.35, L * 0.65, 24)
+
+    class StatusDot(Widget):
+        """Gros point d'etat : vert pulse en marche, rouge fixe a l'arret."""
+        def __init__(self, **kw):
+            super().__init__(size_hint=(None, None), size=(dp(26), dp(26)), **kw)
+            with self.canvas:
+                self.c_halo = Color(0, 0, 0, 0)
+                self.e_halo = Ellipse()
+                self.c_dot = Color(*C_RED)
+                self.e_dot = Ellipse()
+            self.mode, self.phase = "stopped", 0.0
+            self.bind(pos=self._draw, size=self._draw)
+
+        def update(self, mode, phase):
+            self.mode, self.phase = mode, phase
+            self._draw()
+
+        def _draw(self, *_a):
+            col = {"running": C_GREEN, "starting": C_ACCENT}.get(self.mode, C_RED)
+            cx, cy = self.center_x, self.center_y
+            core = dp(14)
+            self.c_dot.rgba = col
+            self.e_dot.pos = (cx - core / 2, cy - core / 2)
+            self.e_dot.size = (core, core)
+            if self.mode in ("running", "starting"):
+                k = (self.phase * 2) % 1.0              # 2 pulsations par tour
+                halo = core + dp(12) * k
+                self.c_halo.rgba = (col[0], col[1], col[2], 0.55 * (1 - k))
+            else:
+                halo = 0
+                self.c_halo.rgba = (0, 0, 0, 0)
+            self.e_halo.pos = (cx - halo / 2, cy - halo / 2)
+            self.e_halo.size = (halo, halo)
+
     def row(height, **kw):
         return BoxLayout(size_hint_y=None, height=height, spacing=dp(8), **kw)
 
@@ -678,7 +922,9 @@ def run_app():
             except Exception:
                 pass
             self.log_lines = []
-            self.engine = Engine(self.cfg, self.user_data_dir, self.log)
+            self.notifier = Notifier()
+            request_notification_permission()
+            self.engine = Engine(self.cfg, self.user_data_dir, self.log, self.notifier.send)
             self._pos_keys = None
             self._hist_len = -1
             self._confirm = {}
@@ -687,15 +933,23 @@ def run_app():
             root = BoxLayout(orientation="vertical")
 
             # En-tete
-            head = BoxLayout(size_hint_y=None, height=dp(60), padding=[dp(16), dp(10)], spacing=dp(8))
+            head = BoxLayout(size_hint_y=None, height=dp(62), padding=[dp(14), dp(9)], spacing=dp(6))
             paint(head, C_CARD)
-            head.add_widget(HLabel("[b]BOOM[/b] TRADE", 21, C_ACCENT))
-            self.badge = HLabel("SIMULATION", 12, C_ACCENT, bold=True, halign="center",
-                                size_hint_x=None, width=dp(100))
+            head.add_widget(HLabel("[b]BOOM[/b]", 21, C_ACCENT, size_hint_x=None, width=dp(66)))
+            self.trade_frame = TradeFrame(size_hint_x=None, width=dp(92))
+            head.add_widget(self.trade_frame)
+            head.add_widget(Widget())
+            self.badge = HLabel("SIMULATION", 11, C_ACCENT, bold=True, halign="center",
+                                size_hint=(None, None), size=(dp(92), dp(30)))
             paint(self.badge, C_INPUT, dp(10))
-            head.add_widget(self.badge)
-            self.head_state = HLabel("", 13, C_MUTED, halign="right", size_hint_x=None, width=dp(105))
-            head.add_widget(self.head_state)
+            badge_box = AnchorLayout(size_hint_x=None, width=dp(92), anchor_y="center")
+            badge_box.add_widget(self.badge)
+            head.add_widget(badge_box)
+            self.status_dot = StatusDot()
+            dot_box = AnchorLayout(size_hint_x=None, width=dp(30), anchor_y="center")
+            dot_box.add_widget(self.status_dot)
+            head.add_widget(dot_box)
+            self.trade_frame.listeners.append(self.status_dot.update)
             root.add_widget(head)
 
             # Pages
@@ -987,7 +1241,7 @@ def run_app():
                                        "simulation.[/color]" % hexcol(C_RED))
                 self.go("settings")
                 return
-            self.engine = Engine(self.cfg, self.user_data_dir, self.log)
+            self.engine = Engine(self.cfg, self.user_data_dir, self.log, self.notifier.send)
             self._pos_keys = None
             self._hist_len = -1
             self.engine.start()
@@ -1024,13 +1278,14 @@ def run_app():
             # en-tete + bouton principal
             self.badge.text = e.mode() if running else ("SIMULATION" if c["paper"] else
                                                         ("TESTNET" if c["testnet"] else "RÉEL"))
-            if e.state == "En marche":
-                dot = C_GREEN
-            elif e.state == "Erreur":
-                dot = C_RED
+            if e.state == "En marche" and running:
+                mode, dot = "running", C_GREEN
+            elif running and e.state != "Erreur":
+                mode, dot = "starting", C_ACCENT
             else:
-                dot = C_ACCENT if running else C_MUTED
-            self.head_state.text = "[color=%s]•[/color] %s" % (hexcol(dot), e.state)
+                mode, dot = "stopped", C_RED
+            self.trade_frame.set_mode(mode)
+            state_line = "[b][color=%s]%s[/color][/b]\n" % (hexcol(dot), e.state)
             if running:
                 self.btn_run.text = "ARRÊTER LE BOT"
                 self.btn_run.set_style(bg=C_RED, fg=C_WHITE)
@@ -1046,11 +1301,11 @@ def run_app():
                 elif si["time"]:
                     parts.append("dernier scan %s · %d filtrées · %d signal(s)" % (
                         time.strftime("%H:%M:%S", time.localtime(si["time"])), si["cands"], si["signals"]))
-                self.lbl_info.text = " · ".join(parts)
+                self.lbl_info.text = state_line + " · ".join(parts)
             elif running:
-                self.lbl_info.text = "Connexion à Binance…"
+                self.lbl_info.text = state_line + "Connexion à Binance…"
             else:
-                self.lbl_info.text = "Le bot est arrêté. Appuyez sur Démarrer pour surveiller le marché."
+                self.lbl_info.text = state_line + "Appuyez sur Démarrer pour surveiller le marché."
 
             # statistiques
             realized = sum(h["pnl"] for h in history)
