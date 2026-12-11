@@ -1,4 +1,3 @@
-@'
 [app]
 title = Boom Trade
 package.name = boom_trade
@@ -21,4 +20,3 @@ p4a.branch = v2024.01.21
 [buildozer]
 log_level = 2
 warn_on_root = 0
-'@ | Set-Content -Encoding ascii buildozer.spec
